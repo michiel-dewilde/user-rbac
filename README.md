@@ -64,6 +64,14 @@
   </table>
 </div>
 
+## 🔀 About this fork (michiel-dewilde/user-rbac)
+
+Fork of [SamAthanas/user-rbac](https://github.com/SamAthanas/user-rbac) (based on its `main` branch after v1.0.1) with three changes to the access check:
+
+- **Entity patterns.** Keys under `entities` (in a role or in `default_restrictions`) may be shell-style patterns (`fnmatch`, case-sensitive), for example `button.*_choreops_claim_chore_*`. An exact entity key always wins over a pattern; otherwise the longest matching pattern applies. This keeps grants working for integrations that create entities dynamically.
+- **Every entity in a call is checked.** A call with several entities (a list, or a comma-separated string) is only allowed if each entity is allowed on its own. Before, the first allowed entity in a list allowed the whole call.
+- **`target` is checked too.** Entities given in a service call's `target` are merged into the check. A target that selects by device, area, floor or label is checked at domain level.
+
 ## ⚠️ Notice:
 This application is under active development and is not stable yet!
 Its ideal for users who want to experiment with basic role based access, and restrict others from being able to call specific actions on your home server. (Perhaps this will finally put an end to people expoiting the search feature or widgets to call actions that are not on your dashboard!) This component has been tested on my own instance quite a bit, but there will likely be some bugs that remain. Feel free to contribute directly or raise an issue if there is something you would like tweaked.

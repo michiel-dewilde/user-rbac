@@ -1,6 +1,8 @@
 """RBAC Middleware for Home Assistant."""
+import fnmatch
 import logging
 import os
+from collections.abc import Mapping
 from typing import Any, Dict, Optional
 from datetime import datetime
 
@@ -18,6 +20,83 @@ _LOGGER = logging.getLogger(__name__)
 DOMAIN = "rbac"
 
 CONFIG_SCHEMA = cv.empty_config_schema(DOMAIN)
+
+
+def _normalize_entity_ids(value) -> list:
+    """Return the entity IDs in a service call value as a flat list.
+
+    Home Assistant accepts a single ID, a list, or a comma-separated string
+    ("light.a, light.b"); all three must be checked entity by entity.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    if isinstance(value, (list, tuple, set)):
+        result = []
+        for item in value:
+            result.extend(_normalize_entity_ids(item))
+        return result
+    return [value]
+
+
+def _service_data_for_check(service_data, target) -> Optional[Dict[str, Any]]:
+    """Merge the entities of a service call's `target` into the data that is checked.
+
+    Without this, a call could pass the check with an allowed entity in
+    `service_data` while acting on other entities given in `target`.
+    A target that selects by device, area, floor or label cannot be checked per
+    entity, so it is checked at domain level (no entity_id).
+    """
+    if not target:
+        return service_data
+    data = dict(service_data or {})
+    if any(target.get(key) for key in ("device_id", "area_id", "floor_id", "label_id")):
+        data.pop("entity_id", None)
+        return data
+    entity_ids = _normalize_entity_ids(data.get("entity_id")) + _normalize_entity_ids(target.get("entity_id"))
+    if entity_ids:
+        data["entity_id"] = entity_ids[0] if len(entity_ids) == 1 else entity_ids
+    return data
+
+
+class _EntityRules(Mapping):
+    """Entity rules that also accept shell-style patterns as keys.
+
+    A key such as ``button.*_choreops_claim_chore_*`` matches every entity ID
+    it fits (fnmatch, case-sensitive). An exact key always wins; otherwise the
+    longest matching pattern is used.
+    """
+
+    def __init__(self, rules):
+        self._rules = rules if isinstance(rules, dict) else {}
+
+    def _key(self, entity_id):
+        if not isinstance(entity_id, str):
+            return None
+        if entity_id in self._rules:
+            return entity_id
+        best = None
+        for key in self._rules:
+            if isinstance(key, str) and any(c in key for c in "*?[") and fnmatch.fnmatchcase(entity_id, key):
+                if best is None or len(key) > len(best):
+                    best = key
+        return best
+
+    def __contains__(self, entity_id):
+        return self._key(entity_id) is not None
+
+    def __getitem__(self, entity_id):
+        key = self._key(entity_id)
+        if key is None:
+            raise KeyError(entity_id)
+        return self._rules[key]
+
+    def __iter__(self):
+        return iter(self._rules)
+
+    def __len__(self):
+        return len(self._rules)
 
 
 class RBACConfigURLSensor(SensorEntity):
@@ -292,7 +371,8 @@ def _patch_service_registry(hass: HomeAssistant):
                 if rbac_enabled:
                     _LOGGER.warning(f"Access config for {user_name}: {access_config}")
                     
-                    access_result, reason = _check_service_access_with_reason(domain, service, service_data, user_id, access_config, self._hass)
+                    check_data = _service_data_for_check(service_data, kwargs.get("target"))
+                    access_result, reason = _check_service_access_with_reason(domain, service, check_data, user_id, access_config, self._hass)
                     
                     if not access_result and service_data and "entity_id" in service_data:
                         _LOGGER.warning(f"Access check result for {user_name}: {access_result}, reason: {reason}")
@@ -572,6 +652,21 @@ def _check_service_access_with_reason(
     
     if not user_id or user_id == "null" or user_id is None:
         return True, "system call (no user_id)"
+
+    # Several entities in one call: every one of them must be allowed on its own.
+    # (Checking the list as a whole would allow the call as soon as one entity matched.)
+    if service_data and "entity_id" in service_data:
+        entity_ids = _normalize_entity_ids(service_data["entity_id"])
+        if len(entity_ids) > 1:
+            for eid in entity_ids:
+                allowed, why = _check_service_access_with_reason(
+                    domain, service, {**service_data, "entity_id": eid}, user_id, access_config, hass
+                )
+                if not allowed:
+                    return False, f"{why} (one of {len(entity_ids)} entities in the call)"
+            return True, f"all {len(entity_ids)} entities allowed"
+        if len(entity_ids) == 1:
+            service_data = {**service_data, "entity_id": entity_ids[0]}
     
     users = access_config.get("users", {})
     user_config = users.get(user_id)
@@ -597,7 +692,7 @@ def _check_service_access_with_reason(
                 entity_id = service_data["entity_id"]
                 if isinstance(entity_id, list):
                     for eid in entity_id:
-                        default_entities = default_restrictions.get("entities", {})
+                        default_entities = _EntityRules(default_restrictions.get("entities", {}))
                         if eid in default_entities:
                             entity_config = default_entities[eid]
                             default_entity_services = entity_config.get("services", [])
@@ -606,7 +701,7 @@ def _check_service_access_with_reason(
                             elif service in default_entity_services:
                                 return False, f"entity {eid} service {service} blocked by default"
                 else:
-                    default_entities = default_restrictions.get("entities", {})
+                    default_entities = _EntityRules(default_restrictions.get("entities", {}))
                     if entity_id in default_entities:
                         entity_config = default_entities[entity_id]
                         default_entity_services = entity_config.get("services", [])
@@ -687,7 +782,7 @@ def _check_service_access_with_reason(
         if isinstance(entity_id, list):
             for eid in entity_id:
                 # Check default entity restrictions
-                default_entities = default_restrictions.get("entities", {})
+                default_entities = _EntityRules(default_restrictions.get("entities", {}))
                 if eid in default_entities:
                     default_entity_config = default_entities[eid]
                     default_entity_services = default_entity_config.get("services", [])
@@ -703,7 +798,7 @@ def _check_service_access_with_reason(
                         # Default block rule
                         if not default_entity_services:  # Default blocks all services
                             # Check if role allows this entity
-                            role_entities = permissions.get("entities", {})
+                            role_entities = _EntityRules(permissions.get("entities", {}))
                             if eid not in role_entities:
                                 return False, f"entity {eid} blocked by default restrictions"
                             role_entity_config = role_entities[eid]
@@ -724,7 +819,7 @@ def _check_service_access_with_reason(
                                     return False, f"entity {eid} service {service} not allowed by role {user_role}"
                         elif service in default_entity_services:  # Default blocks specific service
                             # Check if role allows this service
-                            role_entities = permissions.get("entities", {})
+                            role_entities = _EntityRules(permissions.get("entities", {}))
                             if eid not in role_entities:
                                 return False, f"entity {eid} service {service} blocked by default restrictions"
                             role_entity_config = role_entities[eid]
@@ -743,7 +838,7 @@ def _check_service_access_with_reason(
                                     return False, f"entity {eid} service {service} blocked by role {user_role}"
                 
                 # Check role-specific entity restrictions (always check, even if no default restrictions)
-                role_entities = permissions.get("entities", {})
+                role_entities = _EntityRules(permissions.get("entities", {}))
                 if eid in role_entities:
                     role_entity_config = role_entities[eid]
                     role_entity_services = role_entity_config.get("services", [])
@@ -765,7 +860,7 @@ def _check_service_access_with_reason(
                             return False, f"entity {eid} service {service} blocked by role {user_role}"
         else:
             # Same logic for single entity
-            default_entities = default_restrictions.get("entities", {})
+            default_entities = _EntityRules(default_restrictions.get("entities", {}))
             if entity_id in default_entities:
                 default_entity_config = default_entities[entity_id]
                 default_entity_services = default_entity_config.get("services", [])
@@ -780,7 +875,7 @@ def _check_service_access_with_reason(
                 else:
                     # Default block rule
                     if not default_entity_services:  # Default blocks all services
-                        role_entities = permissions.get("entities", {})
+                        role_entities = _EntityRules(permissions.get("entities", {}))
                         if entity_id not in role_entities:
                             return False, f"entity {entity_id} blocked by default restrictions"
                         role_entity_config = role_entities[entity_id]
@@ -800,7 +895,7 @@ def _check_service_access_with_reason(
                             elif service not in role_entity_services:  # Service not in role's allowed list
                                 return False, f"entity {entity_id} service {service} not allowed by role {user_role}"
                     elif service in default_entity_services:  # Default blocks specific service
-                        role_entities = permissions.get("entities", {})
+                        role_entities = _EntityRules(permissions.get("entities", {}))
                         if entity_id not in role_entities:
                             return False, f"entity {entity_id} service {service} blocked by default restrictions"
                         role_entity_config = role_entities[entity_id]
@@ -819,7 +914,7 @@ def _check_service_access_with_reason(
                                 return False, f"entity {entity_id} service {service} blocked by role {user_role}"
             
             # Check role-specific entity restrictions (always check, even if no default restrictions)
-            role_entities = permissions.get("entities", {})
+            role_entities = _EntityRules(permissions.get("entities", {}))
             if entity_id in role_entities:
                 role_entity_config = role_entities[entity_id]
                 role_entity_services = role_entity_config.get("services", [])
@@ -919,7 +1014,7 @@ def _check_service_access_with_reason(
             entity_name = f"{domain}.{service}"
             entity_ids.append(entity_name)
         
-        role_entities = permissions.get("entities", {})
+        role_entities = _EntityRules(permissions.get("entities", {}))
         for eid in entity_ids:
             if eid in role_entities:
                 entity_config = role_entities[eid]
