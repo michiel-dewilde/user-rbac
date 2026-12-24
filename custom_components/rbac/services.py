@@ -835,6 +835,11 @@ class RBACSensorsView(HomeAssistantView):
         """Get RBAC sensor states."""
         try:
             hass = request.app["hass"]
+            if not await _is_admin_user(hass, request["hass_user"].id, request["hass_user"]):
+                return self.json({
+                    "error": "Admin access required",
+                    "message": "Only administrators can read the RBAC sensors",
+                }, status_code=403)
             
             # Get sensor states
             sensors = {
@@ -948,6 +953,11 @@ class RBACTemplateEvaluateView(HomeAssistantView):
         """Evaluate a template."""
         try:
             hass = request.app["hass"]
+            if not await _is_admin_user(hass, request["hass_user"].id, request["hass_user"]):
+                return self.json({
+                    "error": "Admin access required",
+                    "message": "Only administrators can evaluate templates",
+                }, status_code=403)
             user = request["hass_user"]
             
             # Get template from request
@@ -1348,6 +1358,11 @@ class RBACYamlEditorView(HomeAssistantView):
         """Get the current access_control.yaml content."""
         try:
             hass = request.app["hass"]
+            if not await _is_admin_user(hass, request["hass_user"].id, request["hass_user"]):
+                return self.json({
+                    "error": "Admin access required",
+                    "message": "Only administrators can read the RBAC configuration",
+                }, status_code=403)
             
             # Load configuration directly from the YAML file
             from . import _load_access_control_config
@@ -1366,6 +1381,11 @@ class RBACYamlEditorView(HomeAssistantView):
         """Update the access_control.yaml file with new content."""
         try:
             hass = request.app["hass"]
+            if not await _is_admin_user(hass, request["hass_user"].id, request["hass_user"]):
+                return self.json({
+                    "error": "Admin access required",
+                    "message": "Only administrators can modify the RBAC configuration",
+                }, status_code=403)
             data = await request.json()
             yaml_content = data.get("yaml_content", "")
             
